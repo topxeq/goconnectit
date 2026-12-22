@@ -6,6 +6,7 @@ A Go-based encrypted SOCKS5 proxy service with server and client components.
 
 - **Multiple Encryption Methods**: Supports DES, TXDEF, TXDEE, and TXDE encryption algorithms
 - **SOCKS5 Proxy**: Full SOCKS5 protocol support (IPv4, IPv6, domain name)
+- **Reverse Tunnels**: Expose services on the client's side to the server's network through the encrypted tunnel (see below)
 - **Cross-platform**: Supports both Windows and Linux operating systems
 - **Easy to use**: Simple command-line interface with configurable parameters
 - **Modular design**: Can be used as a library in other Go projects
@@ -120,6 +121,72 @@ Run on your local machine:
 ### Using the Proxy
 
 Configure your application or browser to use SOCKS5 proxy at `127.0.0.1:1080`.
+
+## Reverse Tunnels
+
+Reverse tunnels let computers on the **server's** network reach services on the
+**client's** side (useful when the client is behind NAT and has no public IP).
+The client keeps one long-lived encrypted control connection to the server and
+can register any number of port mappings on it, encrypted with the same method
+as the forward channel.
+
+Typical scenario: a company server with a public IP runs the goconnectit
+server; a home Windows PC (RDP) and a home Linux box (SSH) run clients and
+publish their services through it:
+
+```bash
+# Company server (external IP 123.123.123.123, internal IP 10.11.11.11):
+./goconnectit -mode server -addr 0.0.0.0:8888 -password yourpassword -encrypt txdee \
+    -reverse -reverse-allow 13389,10022 -reverse-bind 10.11.11.11
+
+# Home Windows PC:
+./goconnectit -mode client -server 123.123.123.123:8888 -password yourpassword -encrypt txdee \
+    -reverse-map 13389:127.0.0.1:3389
+
+# Home Linux box:
+./goconnectit -mode client -server 123.123.123.123:8888 -password yourpassword -encrypt txdee \
+    -reverse-map 10022:127.0.0.1:22
+```
+
+Anyone on the company intranet can now run `mstsc 10.11.11.11:13389` to reach
+the home PC's RDP, or `ssh 10.11.11.11:10022` for the Linux box — while the
+public interface never exposes those ports at all.
+
+### Server flags
+
+- `-reverse`: Enable reverse tunnels (off by default)
+- `-reverse-allow`: Ports clients may register, e.g. `13389,10022,20000-20100`
+  (list and ranges allowed; empty = allow all ports)
+- `-reverse-allow-ip`: Source IPs allowed to connect to reverse listeners,
+  e.g. `192.168.1.5,10.0.0.0/8,172.16.0.10-172.16.0.20` (single IPs, CIDR
+  networks and dash ranges can be mixed; empty = allow all sources)
+- `-reverse-bind`: Address to bind reverse listeners to, e.g. an internal IP;
+  empty = all interfaces. Binding to the internal IP keeps reverse ports
+  unreachable from the internet at the socket level
+- `-reverse-password`: Optional additional token required from clients for
+  reverse registrations (separate from the main encryption password)
+
+### Client flags
+
+- `-reverse-map`: Reverse mapping, repeatable: `serverPort:localPort` (local
+  host defaults to 127.0.0.1) or `serverPort:localHost:localPort`, e.g.
+  `-reverse-map 13389:127.0.0.1:3389 -reverse-map 10022:192.168.1.8:22`
+- `-reverse-password`: Token matching the server's `-reverse-password`
+
+### Reconnection behavior
+
+The client's reverse control connection never gives up: on any breakage it
+reconnects with capped backoff (1s growing to 30s) and re-registers every
+mapping automatically. Heartbeats (every 20s, dead after 75s of silence)
+detect half-open connections that TCP alone cannot. While the client is
+offline the server keeps its listeners bound (WAITING state) and parks
+incoming connections for up to 10 seconds (max 16), so short network blips
+are transparent; a reconnecting client takes its ports back over immediately
+and flushes parked connections. Note that sessions in flight when the tunnel
+breaks (e.g. an open RDP window) still need to be reconnected by their
+application — the tunnel itself recovers on its own.
+
+Run both sides with `-debug` to watch registrations, sessions and reconnects.
 
 ## As a Library
 

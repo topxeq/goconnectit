@@ -1,21 +1,12 @@
 package main
 
 import (
-	"flag"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 )
-
-// TestMain helps setup and teardown for tests
-func TestMain(m *testing.M) {
-	// Reset flags for each test
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
-	os.Exit(m.Run())
-}
 
 // getBinaryName returns the platform-specific binary name
 func getBinaryName(base string) string {
@@ -38,12 +29,13 @@ func buildTestBinary(t *testing.T, name string) (string, error) {
 	return binaryPath, nil
 }
 
-// TestFlagParsing tests command line flag parsing
+// TestFlagParsing tests command line flag parsing with cases that terminate
+// on their own (version exits immediately, invalid input exits with an error).
 func TestFlagParsing(t *testing.T) {
 	tests := []struct {
-		name     string
-		args     []string
-		wantErr  bool
+		name    string
+		args    []string
+		wantErr bool
 	}{
 		{
 			name:    "version flag",
@@ -51,28 +43,33 @@ func TestFlagParsing(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "help flag",
-			args:    []string{"-help"},
-			wantErr: false,
-		},
-		{
-			name:    "missing mode",
-			args:    []string{"-password", "secret"},
-			wantErr: true,
-		},
-		{
-			name:    "missing password",
-			args:    []string{"-mode", "server"},
-			wantErr: true,
-		},
-		{
 			name:    "invalid mode",
-			args:    []string{"-mode", "invalid", "-password", "secret"},
+			args:    []string{"-mode", "invalid", "-password", "secretpass"},
 			wantErr: true,
 		},
 		{
-			name:    "client without server",
-			args:    []string{"-mode", "client", "-password", "secret"},
+			name:    "short password",
+			args:    []string{"-mode", "server", "-password", "short"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid encrypt method",
+			args:    []string{"-mode", "server", "-password", "secretpass", "-encrypt", "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid reverse-allow",
+			args:    []string{"-mode", "server", "-password", "secretpass", "-reverse", "-reverse-allow", "not-a-port"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid reverse-allow-ip",
+			args:    []string{"-mode", "server", "-password", "secretpass", "-reverse", "-reverse-allow-ip", "not-an-ip"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid reverse-map",
+			args:    []string{"-mode", "client", "-password", "secretpass", "-reverse-map", "bad"},
 			wantErr: true,
 		},
 	}
@@ -84,14 +81,15 @@ func TestFlagParsing(t *testing.T) {
 				t.Fatalf("Failed to build: %v", err)
 			}
 
-			args := append([]string{}, tt.args...)
-			cmd := exec.Command(binaryPath, args...)
+			cmd := exec.Command(binaryPath, tt.args...)
 			err = cmd.Run()
 
 			if tt.wantErr {
 				if err == nil {
 					t.Error("Expected error, got nil")
 				}
+			} else if err != nil {
+				t.Errorf("Unexpected error: %v", err)
 			}
 		})
 	}
@@ -109,7 +107,7 @@ func TestServerStartStop(t *testing.T) {
 	}
 
 	// Start server
-	cmd := exec.Command(binaryPath, "-mode", "server", "-listen", ":19080", "-password", "test")
+	cmd := exec.Command(binaryPath, "-mode", "server", "-addr", "127.0.0.1:19080", "-password", "testpassword")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
@@ -135,7 +133,7 @@ func TestClientServerIntegration(t *testing.T) {
 	}
 
 	// Start server
-	serverCmd := exec.Command(binaryPath, "-mode", "server", "-listen", ":19081", "-password", "secret", "-verbose")
+	serverCmd := exec.Command(binaryPath, "-mode", "server", "-addr", "127.0.0.1:19081", "-password", "secretpass", "-debug")
 	if err := serverCmd.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
@@ -145,7 +143,7 @@ func TestClientServerIntegration(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Start client
-	clientCmd := exec.Command(binaryPath, "-mode", "client", "-listen", ":19082", "-server", "localhost:19081", "-password", "secret", "-verbose")
+	clientCmd := exec.Command(binaryPath, "-mode", "client", "-local", "127.0.0.1:19082", "-server", "127.0.0.1:19081", "-password", "secretpass", "-debug")
 	if err := clientCmd.Start(); err != nil {
 		t.Fatalf("Failed to start client: %v", err)
 	}
@@ -158,6 +156,43 @@ func TestClientServerIntegration(t *testing.T) {
 	if serverCmd.ProcessState != nil {
 		t.Error("Server process should be running")
 	}
+	if clientCmd.ProcessState != nil {
+		t.Error("Client process should be running")
+	}
+}
+
+// TestReverseFlagIntegration starts a server with reverse tunnels and a client
+// with a reverse mapping and verifies both processes stay alive.
+func TestReverseFlagIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	binaryPath, err := buildTestBinary(t, "test_reverse")
+	if err != nil {
+		t.Fatalf("Failed to build: %v", err)
+	}
+
+	serverCmd := exec.Command(binaryPath, "-mode", "server", "-addr", "127.0.0.1:19086", "-password", "secretpass",
+		"-reverse", "-reverse-allow", "23389,24000-24010", "-reverse-bind", "127.0.0.1")
+	if err := serverCmd.Start(); err != nil {
+		t.Fatalf("Failed to start server: %v", err)
+	}
+	defer serverCmd.Process.Kill()
+
+	time.Sleep(500 * time.Millisecond)
+	if serverCmd.ProcessState != nil {
+		t.Fatal("Server process should be running")
+	}
+
+	clientCmd := exec.Command(binaryPath, "-mode", "client", "-local", "127.0.0.1:19087", "-server", "127.0.0.1:19086",
+		"-password", "secretpass", "-reverse-map", "23389:127.0.0.1:19087")
+	if err := clientCmd.Start(); err != nil {
+		t.Fatalf("Failed to start client: %v", err)
+	}
+	defer clientCmd.Process.Kill()
+
+	time.Sleep(500 * time.Millisecond)
 	if clientCmd.ProcessState != nil {
 		t.Error("Client process should be running")
 	}
@@ -180,9 +215,9 @@ func TestVerboseFlag(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			args := []string{"-mode", "server", "-listen", ":19083", "-password", "test"}
+			args := []string{"-mode", "server", "-addr", "127.0.0.1:19083", "-password", "testpassword"}
 			if tt.verbose {
-				args = append(args, "-verbose")
+				args = append(args, "-debug")
 			}
 
 			cmd := exec.Command(binaryPath, args...)
@@ -203,7 +238,7 @@ func TestListenAddress(t *testing.T) {
 	}
 
 	addresses := []string{
-		":19084",
+		"127.0.0.1:19084",
 		"127.0.0.1:19085",
 	}
 
@@ -214,7 +249,7 @@ func TestListenAddress(t *testing.T) {
 				t.Fatalf("Failed to build: %v", err)
 			}
 
-			cmd := exec.Command(binaryPath, "-mode", "server", "-listen", addr, "-password", "test")
+			cmd := exec.Command(binaryPath, "-mode", "server", "-addr", addr, "-password", "testpassword")
 			if err := cmd.Start(); err != nil {
 				t.Fatalf("Failed to start server on %s: %v", addr, err)
 			}
@@ -230,20 +265,20 @@ func TestListenAddress(t *testing.T) {
 	}
 }
 
-// TestFlagDefaults tests default flag values
-func TestFlagDefaults(t *testing.T) {
-	// This test verifies the flag defaults are properly set
-	tests := []struct {
-		name     string
-		expected string
-	}{
-		{"listen", ":8080"},
+// TestVersionOutput verifies the binary reports its version.
+func TestVersionOutput(t *testing.T) {
+	binaryPath, err := buildTestBinary(t, "test_version")
+	if err != nil {
+		t.Fatalf("Failed to build: %v", err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Flags are parsed in main(), so we just verify the defaults exist
-			t.Logf("Default %s: %s", tt.name, tt.expected)
-		})
+	cmd := exec.Command(binaryPath, "-version")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("Failed to run -version: %v", err)
 	}
+	if len(out) == 0 {
+		t.Error("Expected version output, got none")
+	}
+	t.Logf("Version output: %s", string(out))
 }
